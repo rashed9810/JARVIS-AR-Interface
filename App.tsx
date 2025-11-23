@@ -5,7 +5,7 @@ import { FilesetResolver, FaceLandmarker, HandLandmarker } from '@mediapipe/task
 import { Globe } from './components/Globe';
 import { HUD } from './components/HUD';
 import { JarvisVoice } from './components/JarvisVoice';
-import { Loader, Globe as GlobeIcon } from 'lucide-react';
+import { Loader, Globe as GlobeIcon, AlertCircle } from 'lucide-react';
 
 // Vision Types
 interface VisionState {
@@ -14,46 +14,60 @@ interface VisionState {
   isLoaded: boolean;
 }
 
+interface Metrics {
+  heartRate: number;
+  bloodPressure: string;
+  bodyTemp: number;
+}
+
 const App: React.FC = () => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [vision, setVision] = useState<VisionState>({ faceLandmarker: null, handLandmarker: null, isLoaded: false });
+  const [initError, setInitError] = useState<string | null>(null);
   
   // Tracking State
   const [facePosition, setFacePosition] = useState<{ x: number, y: number } | null>(null);
   const [handPosition, setHandPosition] = useState<{ x: number, y: number } | null>(null);
   const [isPinching, setIsPinching] = useState(false);
+  const [metrics, setMetrics] = useState<Metrics>({ heartRate: 72, bloodPressure: "120/80", bodyTemp: 37.0 });
   
   // Globe Controls
   const [globeRotation, setGlobeRotation] = useState<[number, number, number]>([0, 0, 0]);
   const [globeScale, setGlobeScale] = useState<number>(2.0);
+  const gestureStateRef = useRef({ prevDistance: 0, prevAngle: 0, gestureActive: false });
 
   // Initialization
   useEffect(() => {
     const initVision = async () => {
-      const visionFiles = await FilesetResolver.forVisionTasks(
-        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
-      );
+      try {
+        const visionFiles = await FilesetResolver.forVisionTasks(
+          "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
+        );
 
-      const faceLandmarker = await FaceLandmarker.createFromOptions(visionFiles, {
-        baseOptions: {
-          modelAssetPath: `https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task`,
-          delegate: "GPU"
-        },
-        outputFaceBlendshapes: true,
-        runningMode: "VIDEO",
-        numFaces: 1
-      });
+        const faceLandmarker = await FaceLandmarker.createFromOptions(visionFiles, {
+          baseOptions: {
+            modelAssetPath: `https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task`,
+            delegate: "GPU"
+          },
+          outputFaceBlendshapes: true,
+          runningMode: "VIDEO",
+          numFaces: 1
+        });
 
-      const handLandmarker = await HandLandmarker.createFromOptions(visionFiles, {
-        baseOptions: {
-          modelAssetPath: `https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`,
-          delegate: "GPU"
-        },
-        runningMode: "VIDEO",
-        numHands: 1
-      });
+        const handLandmarker = await HandLandmarker.createFromOptions(visionFiles, {
+          baseOptions: {
+            modelAssetPath: `https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`,
+            delegate: "GPU"
+          },
+          runningMode: "VIDEO",
+          numHands: 2
+        });
 
-      setVision({ faceLandmarker, handLandmarker, isLoaded: true });
+        setVision({ faceLandmarker, handLandmarker, isLoaded: true });
+      } catch (error) {
+        console.error("Error initializing vision:", error);
+        setInitError("Failed to load AI models. Please refresh the page.");
+      }
     };
 
     initVision();
@@ -70,20 +84,32 @@ const App: React.FC = () => {
             width: { ideal: 1920 },
             height: { ideal: 1080 },
             facingMode: "user"
-          }
+          },
+          audio: false
         });
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
-          videoRef.current.addEventListener('loadeddata', () => {
-              requestRef.current = requestAnimationFrame(predictWebcam);
-          });
+          videoRef.current.onloadedmetadata = () => {
+            videoRef.current?.play().catch(err => console.warn("Video play error:", err));
+            requestRef.current = requestAnimationFrame(predictWebcam);
+          };
         }
       } catch (err) {
-        console.error("Error accessing camera:", err);
+        console.error("Camera access error:", err);
+        setInitError("Camera access denied. Please allow camera permissions.");
       }
     };
 
-    startCamera();
+    if (vision.isLoaded) {
+      startCamera();
+    }
+
+    return () => {
+      if (videoRef.current?.srcObject) {
+        const tracks = (videoRef.current.srcObject as MediaStream).getTracks();
+        tracks.forEach(track => track.stop());
+      }
+    };
   }, [vision.isLoaded]);
 
   const lastVideoTime = useRef(-1);
@@ -100,67 +126,97 @@ const App: React.FC = () => {
       lastVideoTime.current = video.currentTime;
       const startTimeMs = performance.now();
 
-      // Face Tracking
-      const faceResult = vision.faceLandmarker.detectForVideo(video, startTimeMs);
-      if (faceResult.faceLandmarks && faceResult.faceLandmarks.length > 0) {
-        // Nose tip (1)
-        const nose = faceResult.faceLandmarks[0][1];
-        // Mirror X for HUD
-        setFacePosition({ x: 1 - nose.x, y: nose.y });
-      } else {
-        setFacePosition(null);
-      }
-
-      // Hand Tracking
-      const handResult = vision.handLandmarker.detectForVideo(video, startTimeMs);
-      if (handResult.landmarks && handResult.landmarks.length > 0) {
-        const landmarks = handResult.landmarks[0];
-        const indexTip = landmarks[8];
-        const thumbTip = landmarks[4];
-        const middleTip = landmarks[12];
-        
-        // Mirror X for Cursor
-        const cursorX = 1 - indexTip.x;
-        const cursorY = indexTip.y;
-        setHandPosition({ x: cursorX, y: cursorY });
-
-        // Pinch Logic
-        const dx = indexTip.x - thumbTip.x;
-        const dy = indexTip.y - thumbTip.y;
-        const dist = Math.sqrt(dx*dx + dy*dy);
-        
-        // Smooth pinch threshold
-        const pinching = dist < 0.08;
-        setIsPinching(pinching);
-
-        if (pinching) {
-            // Control Scale with Y (inverted)
-            // Map Y 0.2-0.8 to Scale 1.0-3.5
-            const normalizedY = Math.max(0, Math.min(1, 1 - cursorY));
-            const targetScale = 1.0 + normalizedY * 2.5;
-            setGlobeScale(prev => prev + (targetScale - prev) * 0.1);
+      try {
+        // Face Tracking
+        const faceResult = vision.faceLandmarker.detectForVideo(video, startTimeMs);
+        if (faceResult.faceLandmarks && faceResult.faceLandmarks.length > 0) {
+          const nose = faceResult.faceLandmarks[0][1];
+          setFacePosition({ x: 1 - nose.x, y: nose.y });
+          
+          // Update simulated metrics based on head movement
+          setMetrics(prev => ({
+            heartRate: Math.round(72 + Math.sin(Date.now() / 1000) * 8),
+            bloodPressure: "120/80",
+            bodyTemp: 37.0 + Math.random() * 0.3
+          }));
         } else {
-            // Control Rotation with X relative to center
-            // Center is 0.5
-            const rotationForce = (cursorX - 0.5) * 0.1;
-            setGlobeRotation(prev => [prev[0], prev[1] + rotationForce, prev[2]]);
+          setFacePosition(null);
         }
-      } else {
-        setHandPosition(null);
-        setIsPinching(false);
-        // Auto idle rotation
-        setGlobeRotation(prev => [prev[0], prev[1] + 0.002, prev[2]]);
+
+        // Hand Tracking
+        const handResult = vision.handLandmarker.detectForVideo(video, startTimeMs);
+        if (handResult.landmarks && handResult.landmarks.length > 0) {
+          const landmarks = handResult.landmarks[0];
+          const indexTip = landmarks[8];
+          const thumbTip = landmarks[4];
+          const middleTip = landmarks[12];
+          
+          const cursorX = 1 - indexTip.x;
+          const cursorY = indexTip.y;
+          setHandPosition({ x: cursorX, y: cursorY });
+
+          // Pinch Detection
+          const dx = indexTip.x - thumbTip.x;
+          const dy = indexTip.y - thumbTip.y;
+          const dist = Math.sqrt(dx*dx + dy*dy);
+          const pinching = dist < 0.08;
+          setIsPinching(pinching);
+
+          if (pinching) {
+            // Pinch gesture: control scale with vertical position
+            const normalizedY = Math.max(0, Math.min(1, 1 - cursorY));
+            const targetScale = 1.2 + normalizedY * 3.0;
+            setGlobeScale(prev => prev + (targetScale - prev) * 0.12);
+            gestureStateRef.current.gestureActive = true;
+          } else if (gestureStateRef.current.gestureActive) {
+            // Two-finger gesture detection for rotation
+            const wristPos = landmarks[0];
+            const palmCenter = { x: (indexTip.x + thumbTip.x) / 2, y: (indexTip.y + thumbTip.y) / 2 };
+            
+            // Calculate rotation from hand position relative to center
+            const rotationX = (cursorY - 0.5) * 0.1;
+            const rotationY = (cursorX - 0.5) * 0.12;
+            
+            setGlobeRotation(prev => [prev[0] + rotationX * 0.15, prev[1] + rotationY * 0.15, prev[2]]);
+            gestureStateRef.current.gestureActive = false;
+          }
+        } else {
+          setHandPosition(null);
+          setIsPinching(false);
+          gestureStateRef.current.gestureActive = false;
+          // Auto idle rotation
+          setGlobeRotation(prev => [prev[0], prev[1] + 0.0015, prev[2]]);
+        }
+      } catch (error) {
+        console.warn("Prediction error:", error);
       }
     }
     requestRef.current = requestAnimationFrame(predictWebcam);
   }, [vision]);
 
   useEffect(() => {
-      return () => cancelAnimationFrame(requestRef.current);
+      return () => {
+        if (requestRef.current) {
+          cancelAnimationFrame(requestRef.current);
+        }
+      };
   }, []);
 
   return (
-    <div className="relative w-full h-screen bg-black overflow-hidden font-rajdhani select-none cursor-none">
+    <div className="relative w-full h-screen bg-black overflow-hidden font-rajdhani select-none cursor-none">{initError && (
+        <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm">
+          <div className="flex flex-col items-center gap-4 p-8 border border-red-600/50 bg-black/90 rounded-lg">
+            <AlertCircle className="w-12 h-12 text-red-500" />
+            <p className="text-red-400 text-center max-w-sm">{initError}</p>
+            <button 
+              onClick={() => window.location.reload()}
+              className="px-4 py-2 bg-red-600/20 border border-red-600 text-red-400 rounded hover:bg-red-600/30"
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      )}
       
       {/* 1. Video Layer (Mirrored) */}
       <div className="absolute inset-0 z-0">
@@ -184,10 +240,10 @@ const App: React.FC = () => {
       </div>
 
       {/* 3. Loading Screen */}
-      {!vision.isLoaded && (
+      {!vision.isLoaded && !initError && (
         <div className="absolute inset-0 flex flex-col items-center justify-center bg-black z-50">
            <div className="w-full max-w-md p-8 border border-cyan-900/50 bg-black/90 backdrop-blur-xl relative overflow-hidden">
-              <div className="absolute top-0 left-0 w-full h-1 bg-cyan-500 animate-pulse"></div>
+              <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-cyan-600 to-cyan-400 animate-pulse"></div>
               <div className="flex items-center gap-4 mb-6">
                  <div className="w-12 h-12 rounded-full border-2 border-cyan-500 border-t-transparent animate-spin"></div>
                  <div>
@@ -196,12 +252,12 @@ const App: React.FC = () => {
                  </div>
               </div>
               <div className="space-y-1">
-                  <div className="h-0.5 w-full bg-cyan-900 overflow-hidden">
-                     <div className="h-full bg-cyan-500 w-2/3 animate-[shimmer_2s_infinite]"></div>
+                  <div className="h-0.5 w-full bg-cyan-900 overflow-hidden rounded">
+                     <div className="h-full bg-gradient-to-r from-cyan-500 to-cyan-400 w-2/3 animate-[shimmer_2s_infinite]"></div>
                   </div>
                   <div className="flex justify-between text-[10px] text-cyan-600 font-mono">
-                     <span>MEM: 64TB OK</span>
-                     <span>NEURAL: ACTIVE</span>
+                     <span>MODELS: LOADING</span>
+                     <span>STATUS: ONLINE</span>
                   </div>
               </div>
            </div>
@@ -267,7 +323,7 @@ const App: React.FC = () => {
 
         {/* Face HUD (Dynamic Position) */}
         {facePosition && (
-           <HUD x={facePosition.x} y={facePosition.y} />
+           <HUD x={facePosition.x} y={facePosition.y} metrics={metrics} />
         )}
 
         {/* Voice Module (Bottom Center) */}
