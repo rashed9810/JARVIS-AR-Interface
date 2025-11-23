@@ -1,0 +1,8 @@
+{
+  "name": "JARVIS AR Interface",
+  "description": "A Tony Stark inspired Augmented Reality HUD with head tracking, hand-controlled 3D globe, and Gemini Live voice interaction.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone"
+  ]
+}
